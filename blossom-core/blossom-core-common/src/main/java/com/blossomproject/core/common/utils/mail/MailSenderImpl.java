@@ -2,6 +2,11 @@ package com.blossomproject.core.common.utils.mail;
 
 import com.google.common.base.Preconditions;
 import com.mailjet.client.MailjetClient;
+import com.mailjet.client.errors.MailjetException;
+import com.mailjet.client.transactional.response.MessageResult;
+import com.mailjet.client.transactional.response.SendEmailError;
+import com.mailjet.client.transactional.response.SendEmailsResponse;
+import com.mailjet.client.transactional.response.SentMessageStatus;
 import com.mailjet.client.transactional.Attachment;
 import com.mailjet.client.transactional.SendContact;
 import com.mailjet.client.transactional.SendEmailsRequest;
@@ -11,7 +16,10 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.MessageSource;
+import org.springframework.core.io.FileSystemResource;
 import org.springframework.core.io.InputStreamSource;
+import org.springframework.mail.MailPreparationException;
+import org.springframework.mail.MailSendException;
 import org.springframework.mail.javamail.JavaMailSender;
 import org.springframework.mail.javamail.MimeMessageHelper;
 import org.springframework.ui.freemarker.FreeMarkerTemplateUtils;
@@ -21,7 +29,8 @@ import jakarta.mail.Message;
 import jakarta.mail.internet.InternetAddress;
 import jakarta.mail.internet.MimeMessage;
 
-import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.net.URLConnection;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.*;
@@ -237,44 +246,101 @@ public class MailSenderImpl extends DeprecatedMailSenderImpl implements MailSend
       emailbuilder.to(new SendContact(dest.getAddress()));
     });
 
-    emailbuilder.from(new SendContact(mail.getFrom().getAddress())).htmlPart(htmlContent).textPart(textContent).attachments(convertAttachment(mail.getAttachments())).subject(mail.getMailSubject());
+    // The subject is a message key or a text, as for the SMTP sending
+    final String subject = this.messageSource
+      .getMessage(mail.getMailSubject(), new Object[]{}, mail.getMailSubject(), mail.getLocale());
+    emailbuilder.from(new SendContact(mail.getFrom().getAddress())).htmlPart(htmlContent).textPart(textContent)
+      .attachments(convertAttachment(mail.getAttachments())).subject(subject);
     var emailRequest = SendEmailsRequest.builder().message(emailbuilder.build()).build();
-   try{
-     var response = emailRequest.sendWith(mailjetClient );
-     LOGGER.info("Result from email sending via mailjet : {}", response);
-   }catch (Exception e){
-     LOGGER.error("Unable to send mailjet email : {}", e.getMessage());
-   }
+    String recipients = Stream.of(mail.getTo(), mail.getCc(), mail.getBcc()).filter(Objects::nonNull)
+      .flatMap(Set::stream).map(InternetAddress::getAddress).collect(Collectors.joining(", "));
+
+    SendEmailsResponse response;
+    try {
+      response = post(emailRequest);
+    } catch (Exception e) {
+      // Logged here too: an asynchronous sending has no other trace
+      LOGGER.error("Mail via Mailjet non envoyé à {} : {}", recipients, e.getMessage(), e);
+      throw new MailSendException("Envoi via Mailjet impossible : " + e.getMessage(), e);
+    }
+    String errors = errors(response);
+    if (errors != null) {
+      LOGGER.error("Mail via Mailjet refusé pour {} : {}", recipients, errors);
+      throw new MailSendException("Mail refusé par Mailjet : " + errors);
+    }
+    LOGGER.info("Mail via Mailjet envoyé à {} : {}", recipients, Arrays.stream(response.getMessages())
+      .flatMap(message -> Stream.of(message.getTo(), message.getCc(), message.getBcc()).filter(Objects::nonNull)
+        .flatMap(List::stream))
+      .map(result -> result.getEmail() + " (" + result.getMessageID() + ")").collect(Collectors.joining(", ")));
+  }
+
+  /**
+   * The request to Mailjet, replaced in the tests
+   */
+  SendEmailsResponse post(SendEmailsRequest request) throws MailjetException {
+    return request.sendWith(mailjetClient);
+  }
+
+  /**
+   * The errors Mailjet gives for the messages it did not accept (mj-0012 on Attachments[0].Base64Content…), null when
+   * every message was accepted
+   */
+  static String errors(SendEmailsResponse response) {
+    if (response == null || response.getMessages() == null || response.getMessages().length == 0) {
+      return "réponse vide";
+    }
+    List<String> errors = new ArrayList<>();
+    for (MessageResult message : response.getMessages()) {
+      if (message.getStatus() == SentMessageStatus.SUCCESS) {
+        continue;
+      }
+      if (message.getErrors() == null || message.getErrors().length == 0) {
+        errors.add(String.valueOf(message.getStatus()));
+        continue;
+      }
+      for (SendEmailError error : message.getErrors()) {
+        String related = error.getErrorRelatedTo() == null ? "" : " (" + String.join(", ", error.getErrorRelatedTo()) + ")";
+        errors.add(error.getErrorCode() + " " + error.getErrorMessage() + related);
+      }
+    }
+    return errors.isEmpty() ? null : String.join(" ; ", errors);
   }
 
   private List<Attachment> convertAttachment(List<BlossomMailAttachment> attachments){
     return attachments.stream().map(this::convertAttachment).filter(Objects::nonNull).collect(Collectors.toList());
   }
 
-  Attachment convertAttachment(BlossomMailAttachment attachment){
-    if(attachment instanceof InputStreamMailAttachment inputStreamMailAttachment){
-
-      return Attachment.builder().filename(inputStreamMailAttachment.getFilename()).contentType(inputStreamMailAttachment.getContentType()).base64Content(convertInputStreamToString(inputStreamMailAttachment.getSource())).build();
-    }else if(attachment instanceof FileMailAttachment fileMailAttachment){
-    return Attachment.builder().build();
+  /**
+   * A file that cannot be read, or an empty one, stops the mail: it is never sent with an empty attachment
+   */
+  Attachment convertAttachment(BlossomMailAttachment attachment) {
+    if (attachment instanceof InputStreamMailAttachment inputStreamMailAttachment) {
+      return Attachment.builder().filename(inputStreamMailAttachment.getFilename())
+        .contentType(inputStreamMailAttachment.getContentType())
+        .base64Content(base64(inputStreamMailAttachment.getFilename(), inputStreamMailAttachment.getSource())).build();
+    } else if (attachment instanceof FileMailAttachment fileMailAttachment) {
+      File file = fileMailAttachment.getFile();
+      String contentType = URLConnection.guessContentTypeFromName(file.getName());
+      return Attachment.builder().filename(file.getName())
+        .contentType(contentType == null ? "application/octet-stream" : contentType)
+        .base64Content(base64(file.getName(), new FileSystemResource(file))).build();
     }
-return null;
+    throw new MailPreparationException("Pièce jointe d'un type inconnu : " + attachment);
   }
 
-
-  private String convertInputStreamToString(InputStreamSource inputStreamSource){
-    try (ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
-         InputStream inputStream = inputStreamSource.getInputStream()) {
-      byte[] buffer = new byte[8192];
-      int bytesRead;
-      while ((bytesRead = inputStream.read(buffer)) != -1) {
-        outputStream.write(buffer, 0, bytesRead);
-      }
-      return Base64.getEncoder().encodeToString(outputStream.toByteArray());
+  private static String base64(String name, InputStreamSource source) {
+    byte[] content;
+    try (InputStream inputStream = source.getInputStream()) {
+      content = inputStream == null ? new byte[0] : inputStream.readAllBytes();
     } catch (Exception e) {
-      LOGGER.error("Unable to convert to base64 string : {}", e.getMessage());
-      return "";
+      LOGGER.error("Pièce jointe {} illisible : {}", name, e.getMessage(), e);
+      throw new MailPreparationException("La pièce jointe « " + name + " » ne peut pas être lue", e);
     }
+    if (content.length == 0) {
+      LOGGER.error("Pièce jointe {} vide : mail non envoyé", name);
+      throw new MailPreparationException("La pièce jointe « " + name + " » est vide");
+    }
+    return Base64.getEncoder().encodeToString(content);
   }
 
   private void enrichContext(Map<String, Object> ctx, Locale locale) {
